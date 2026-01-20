@@ -88,9 +88,20 @@ from mypy.graph_utils import prepare_sccs, strongly_connected_components, topsor
 from mypy.indirection import TypeIndirectionVisitor
 from mypy.ipc import BadStatus, IPCClient, IPCMessage, read_status, ready_to_read, receive, send
 from mypy.messages import MessageBuilder
-from mypy.nodes import Import, ImportAll, ImportBase, ImportFrom, MypyFile, SymbolTable
+from mypy.nodes import (
+    ClassDef,
+    FuncDef,
+    Import,
+    ImportAll,
+    ImportBase,
+    ImportFrom,
+    MypyFile,
+    SymbolTable,
+    Var,
+)
 from mypy.partially_defined import PossiblyUndefinedVariableVisitor
 from mypy.semanal import SemanticAnalyzer
+from mypy.traverser import TraverserVisitor
 from mypy.semanal_pass1 import SemanticAnalyzerPreAnalysis
 from mypy.util import (
     DecodeError,
@@ -474,6 +485,12 @@ def build_inner(
             exclude_from_backups(options.cache_dir)
         if os.path.isdir(options.cache_dir):
             record_missing_stub_packages(options.cache_dir, manager.missing_stub_packages)
+        
+        # Export inferred types and annotation errors for migration tool
+        if options.export_inferred_types:
+            export_inferred_types_to_json(manager, options.export_inferred_types)
+        if options.export_annotation_errors:
+            export_annotation_errors_to_json(manager, options.export_annotation_errors)
 
 
 def default_data_dir() -> str:
@@ -782,6 +799,10 @@ class BuildManager:
             self.import_map,
         )
         self.all_types: dict[Expression, Type] = {}  # Enabled by export_types
+        # Storage for exported inferred types (for migration tool)
+        self.exported_variable_types: list[dict[str, Any]] = []
+        # Storage for exported annotation errors (for migration tool)
+        self.exported_annotation_errors: list[dict[str, Any]] = []
         self.indirection_detector = TypeIndirectionVisitor()
         self.stale_modules: set[str] = set()
         self.rechecked_modules: set[str] = set()
@@ -2640,6 +2661,10 @@ class State:
             if options.export_types:
                 manager.all_types.update(self.type_map())
 
+            # Export inferred variable types for migration tool
+            if options.export_inferred_types:
+                export_inferred_variable_types(self.tree, self.xpath, manager)
+
             # We should always patch indirect dependencies, even in full (non-incremental) builds,
             # because the cache still may be written, and it must be correct.
             self.patch_indirect_dependencies(
@@ -3970,6 +3995,146 @@ def write_undocumented_ref_info(
 
     deps_json = get_undocumented_ref_info_json(state.tree, type_map)
     metastore.write(ref_info_file, json_dumps(deps_json))
+
+
+def export_inferred_types_to_json(manager: BuildManager, output_file: str) -> None:
+    """Export inferred variable types to JSON file for migration tool.
+    
+    Collects all Var nodes with their inferred types from all processed modules.
+    """
+    from mypy.strconv import StrConv
+    from mypy.traverser import TraverserVisitor
+    
+    class VarTypeCollector(TraverserVisitor):
+        """Visitor to collect all Var nodes with their types."""
+        
+        def __init__(self, modules: dict[str, MypyFile], options: Options) -> None:
+            self.modules = modules
+            self.options = options
+            self.var_types: list[dict[str, Any]] = []
+            self.str_conv = StrConv(options=options)
+        
+        def visit_mypy_file(self, o: MypyFile) -> None:
+            # Visit all definitions in the file
+            for defn in o.defs:
+                defn.accept(self)
+            # Also check symbol table for module-level variables
+            self.collect_vars_from_symbol_table(o.names, o.path, "")
+        
+        def visit_class_def(self, o: ClassDef) -> None:
+            # Collect class variables
+            if o.info:
+                self.collect_vars_from_symbol_table(o.info.names, o.info.defn.file, o.info.name)
+            # Visit nested definitions
+            for defn in o.defs:
+                defn.accept(self)
+        
+        def visit_func_def(self, o: FuncDef) -> None:
+            # Collect function arguments and local variables
+            if o.info:
+                # Method - check class context
+                context = f"{o.info.name}.{o.name}"
+            else:
+                context = o.name
+            for arg in o.arguments:
+                if arg.variable.type:
+                    self._record_var(
+                        arg.variable, 
+                        o.info.defn.file if o.info else "", 
+                        context
+                    )
+            # Visit body for local variables (handled by symbol table in semantic analysis)
+            super().visit_func_def(o)
+        
+        def collect_vars_from_symbol_table(
+            self, names: SymbolTable, file_path: str, context: str
+        ) -> None:
+            """Collect variables from a symbol table."""
+            for name, node in names.items():
+                if isinstance(node.node, Var) and node.node.type:
+                    self._record_var(node.node, file_path, context)
+        
+        def _record_var(self, var: Var, file_path: str, context: str) -> None:
+            """Record a variable's type information."""
+            if not var.type:
+                return
+            
+            # Get absolute path
+            abs_path = os.path.abspath(file_path) if file_path else ""
+            
+            # Get fullname
+            fullname = var.fullname if var.fullname else (f"{context}.{var.name}" if context else var.name)
+            
+            # Convert type to string
+            type_str = self.str_conv.stringify_type(var.type)
+            
+            self.var_types.append({
+                "name": var.name,
+                "fullname": fullname,
+                "file": abs_path,
+                "line": var.line,
+                "column": var.column,
+                "type": type_str,
+                "context": context,
+            })
+    
+    collector = VarTypeCollector(manager.modules, manager.options)
+    for module in manager.modules.values():
+        collector.visit_mypy_file(module)
+    
+    # Write to JSON file
+    output_data = {
+        "variables": collector.var_types,
+        "version": __version__,
+    }
+    
+    with open(output_file, "w") as f:
+        json.dump(output_data, f, indent=2)
+
+
+def export_annotation_errors_to_json(manager: BuildManager, output_file: str) -> None:
+    """Export annotation errors to JSON file for migration tool.
+    
+    Collects all "Need type annotation" errors with VAR_ANNOTATED code.
+    """
+    from mypy import errorcodes as codes
+    
+    annotation_errors: list[dict[str, Any]] = []
+    
+    # Get all errors
+    for file_path, error_list in manager.errors.error_info_map.items():
+        for error_info in error_list:
+            # Only collect VAR_ANNOTATED errors
+            if error_info.code == codes.VAR_ANNOTATED:
+                # Extract variable name from error message
+                # Format: "Need type annotation for "name""
+                var_name = ""
+                message = error_info.message
+                if 'Need type annotation for "' in message:
+                    start = message.find('Need type annotation for "') + len('Need type annotation for "')
+                    end = message.find('"', start)
+                    if end > start:
+                        var_name = message[start:end]
+                
+                abs_path = os.path.abspath(file_path) if file_path else ""
+                
+                annotation_errors.append({
+                    "name": var_name,
+                    "fullname": "",  # Will be filled in by matching with inferred types
+                    "file": abs_path,
+                    "line": error_info.line,
+                    "column": error_info.column,
+                    "message": message,
+                })
+    
+    # Write to JSON file
+    output_data = {
+        "annotation_errors": annotation_errors,
+        "version": __version__,
+    }
+    
+    with open(output_file, "w") as f:
+        json.dump(output_data, f, indent=2)
 
 
 def serialize_codes(errs: list[ErrorTuple]) -> list[SerializedError]:

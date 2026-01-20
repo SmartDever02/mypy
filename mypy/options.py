@@ -375,6 +375,10 @@ class Options:
         self.bazel = False
         # If True, export inferred types for all expressions as BuildResult.types
         self.export_types = False
+        # Path to JSON file for exporting inferred variable types (for migration tool)
+        self.export_inferred_types: str | None = None
+        # Path to JSON file for exporting annotation errors (for migration tool)
+        self.export_annotation_errors: str | None = None
         # List of package roots -- directories under these are packages even
         # if they don't have __init__.py.
         self.package_root: list[str] = []

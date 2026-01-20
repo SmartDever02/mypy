@@ -1150,6 +1150,16 @@ def define_options(
     )
     # This undocumented feature exports limited line-level dependency information.
     internals_group.add_argument("--export-ref-info", action="store_true", help=argparse.SUPPRESS)
+    internals_group.add_argument(
+        "--export-inferred-types",
+        metavar="FILE",
+        help="Export inferred variable types to JSON file (for migration tool)",
+    )
+    internals_group.add_argument(
+        "--export-annotation-errors",
+        metavar="FILE",
+        help="Export annotation errors to JSON file (for migration tool)",
+    )
 
     # Experimental parallel type-checking support.
     internals_group.add_argument(
