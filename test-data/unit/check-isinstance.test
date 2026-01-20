@@ -3035,3 +3035,24 @@ if isinstance(a, B):
     c = a
 
 [builtins fixtures/isinstance.pyi]
+
+[case testNarrowingWithNegativeIntersectionIdentityCheck]
+# Regression test for issue #20597
+# When we have isinstance narrowing followed by an identity check,
+# the identity check should respect the previous narrowing.
+from typing import Any
+
+class array: ...
+
+def get_result() -> Any: ...
+
+def foo(x: str | array) -> str:
+    result = get_result()
+    if isinstance(result, array):
+        return "asdf"
+    if result is x:
+        reveal_type(result)  # N: Revealed type is "str"
+        return result
+    raise
+
+[builtins fixtures/isinstance.pyi]

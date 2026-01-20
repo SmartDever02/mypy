@@ -6798,7 +6798,13 @@ class TypeChecker(NodeVisitor[None], TypeCheckerSharedApi):
                 for j, target in type_targets:
                     if i == j:
                         continue
-                    expr_type = operand_types[i]
+                    # Use narrow_type_from_binder to get the current narrowed type
+                    # from the binder combined with the known type. This is important
+                    # when we have prior narrowing from isinstance checks or other
+                    # conditions. Fall back to operand_types[i] if narrowing fails.
+                    expr_type = self.expr_checker.narrow_type_from_binder(
+                        operands[i], operand_types[i]
+                    ) or operand_types[i]
                     if_map, else_map = conditional_types_to_typemaps(
                         operands[i], *conditional_types(expr_type, [target])
                     )
