@@ -3035,3 +3035,23 @@ if isinstance(a, B):
     c = a
 
 [builtins fixtures/isinstance.pyi]
+
+[case testMultipleHasAttr]
+# Regression test for issue #20596
+# When we have multiple hasattr checks chained with 'and',
+# subsequent hasattr checks should respect narrowing from previous checks.
+# flags: --warn-unreachable
+from __future__ import annotations
+from typing import Any
+
+def len(obj: object) -> Any: ...
+
+def f(x: type | str):
+    if (
+        hasattr(x, "__origin__")
+        and x.__origin__ is list
+        and hasattr(x, "__args__")
+        and len(x.__args__) == 1
+    ):
+        reveal_type(x.__args__[0])  # N: Revealed type is "Any"
+[builtins fixtures/module.pyi]

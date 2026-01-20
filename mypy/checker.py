@@ -6394,7 +6394,14 @@ class TypeChecker(NodeVisitor[None], TypeCheckerSharedApi):
                     return {}, {}
                 attr = try_getting_str_literals(node.args[1], self.lookup_type(node.args[1]))
                 if literal(expr) == LITERAL_TYPE and attr and len(attr) == 1:
-                    return self.hasattr_type_maps(expr, self.lookup_type(expr), attr[0])
+                    # Use narrow_type_from_binder to get the current narrowed type
+                    # from the binder combined with the known type. This is important
+                    # when we have prior narrowing from previous hasattr checks or other
+                    # conditions in an 'and' chain. Fall back to lookup_type if narrowing fails.
+                    expr_type = self.lookup_type(expr)
+                    narrowed_type = self.expr_checker.narrow_type_from_binder(expr, expr_type)
+                    source_type = narrowed_type if narrowed_type is not None else expr_type
+                    return self.hasattr_type_maps(expr, source_type, attr[0])
             else:
                 type_is, type_guard = None, None
                 called_type = self.lookup_type_or_none(node.callee)
